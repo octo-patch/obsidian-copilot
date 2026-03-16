@@ -3,6 +3,8 @@ import { AI_SENDER, USER_SENDER } from "@/constants";
 import ChainManager from "@/LLMProviders/chainManager";
 import { parseReasoningBlock } from "@/LLMProviders/chainRunner/utils/AgentReasoningState";
 import { logError, logInfo, logWarn } from "@/logger";
+import { sanitizeVaultPathSegment } from "@/projects/projectUtils";
+import { hasKnownProjectPrefix } from "@/utils/chatHistoryUtils";
 import { getSettings } from "@/settings/model";
 import { ChatMessage } from "@/types/message";
 import {
@@ -135,23 +137,42 @@ export class ChatPersistenceManager {
               // Read existing frontmatter to preserve lastAccessedAt and topic
               const conflictFrontmatter =
                 this.app.metadataCache.getFileCache(conflictFile)?.frontmatter;
-              existingTopic = conflictFrontmatter?.topic ?? existingTopic;
-              const conflictLastAccessedAt = conflictFrontmatter?.lastAccessedAt;
 
-              // Regenerate content with preserved frontmatter values
-              const updatedContent = this.generateNoteContent(
-                chatContent,
-                firstMessageEpoch,
-                modelKey,
-                existingTopic,
-                conflictLastAccessedAt
-              );
-              await this.app.vault.modify(conflictFile, updatedContent);
-              targetFile = conflictFile;
-              new Notice("Existing chat note found - updating it now.");
-              logInfo(
-                `[ChatPersistenceManager] Resolved save conflict by updating existing chat file: ${conflictFile.path}`
-              );
+              // Reason: verify projectId before overwriting to prevent silent data corruption
+              // when two different project IDs sanitize to the same filename prefix.
+              const conflictProjectId = conflictFrontmatter?.projectId;
+              const currentProjectId = currentProject?.id;
+              if (
+                conflictProjectId &&
+                currentProjectId &&
+                conflictProjectId !== currentProjectId
+              ) {
+                // Different project owns this file — generate a unique name instead
+                const uniqueName = `${settings.defaultSaveFolder}/${sanitizeVaultPathSegment(currentProjectId)}__chat-${firstMessageEpoch}.md`;
+                targetFile = await this.app.vault.create(uniqueName, noteContent);
+                new Notice(`Chat saved as note: ${uniqueName}`);
+                logWarn(
+                  `[ChatPersistenceManager] Avoided cross-project overwrite. Created: ${uniqueName}`
+                );
+              } else {
+                existingTopic = conflictFrontmatter?.topic ?? existingTopic;
+                const conflictLastAccessedAt = conflictFrontmatter?.lastAccessedAt;
+
+                // Regenerate content with preserved frontmatter values
+                const updatedContent = this.generateNoteContent(
+                  chatContent,
+                  firstMessageEpoch,
+                  modelKey,
+                  existingTopic,
+                  conflictLastAccessedAt
+                );
+                await this.app.vault.modify(conflictFile, updatedContent);
+                targetFile = conflictFile;
+                new Notice("Existing chat note found - updating it now.");
+                logInfo(
+                  `[ChatPersistenceManager] Resolved save conflict by updating existing chat file: ${conflictFile.path}`
+                );
+              }
             } else {
               // File exists on disk but not in vault cache (hidden directory)
               await this.app.vault.adapter.write(preferredFileName, noteContent);
@@ -162,7 +183,10 @@ export class ChatPersistenceManager {
             }
           } else if (this.isNameTooLongError(error)) {
             // Single fallback: minimal guaranteed-to-work filename with project prefix
-            const filePrefix = currentProject ? `${currentProject.id}__` : "";
+            const currentProject = getCurrentProject();
+            const filePrefix = currentProject
+              ? `${sanitizeVaultPathSegment(currentProject.id)}__`
+              : "";
             const fallbackName = `${settings.defaultSaveFolder}/${filePrefix}chat-${firstMessageEpoch}.md`;
 
             try {
@@ -243,6 +267,31 @@ export class ChatPersistenceManager {
   }
 
   /**
+   * Read the exact projectId stored in a chat note's frontmatter.
+   * Reason: uses frontmatter instead of filename prefix to avoid collisions when
+   * different raw project IDs sanitize to the same filename prefix.
+   * Falls back to adapter read for hidden-directory files where metadataCache is null.
+   */
+  private async getChatFileProjectId(file: TFile): Promise<string | undefined> {
+    const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+    let projectId: unknown = fm?.projectId;
+
+    // Reason: hidden-directory files are synthetic TFiles not indexed by metadataCache
+    if (projectId === undefined && !fm) {
+      try {
+        const adapterFm = await readFrontmatterViaAdapter(this.app, file.path);
+        projectId = adapterFm?.projectId;
+      } catch {
+        return undefined;
+      }
+    }
+
+    if (typeof projectId === "string") return projectId.trim() || undefined;
+    if (typeof projectId === "number") return String(projectId);
+    return undefined;
+  }
+
+  /**
    * Get all chat history files from the vault
    */
   async getChatHistoryFiles(): Promise<TFile[]> {
@@ -250,19 +299,44 @@ export class ChatPersistenceManager {
     const folderFiles = await listMarkdownFiles(this.app, settings.defaultSaveFolder);
     if (folderFiles.length === 0) return [];
 
-    // Get current project ID if in a project
     const currentProject = getCurrentProject();
 
-    // Filter files based on project context
-    return folderFiles.filter((file) => {
-      if (currentProject) {
-        // In project mode, only show files for this project
-        return file.basename.startsWith(`${currentProject.id}__`);
-      } else {
-        // In non-project mode, only show files without project prefix
-        return !file.basename.includes("__") || !file.basename.split("__")[0];
-      }
-    });
+    // Reason: pre-filter by filename prefix to avoid O(n) frontmatter reads.
+    // New chat files use `<sanitizedId>__` prefix; legacy files may use the raw ID.
+    if (currentProject) {
+      const sanitizedPrefix = `${sanitizeVaultPathSegment(currentProject.id)}__`;
+      const rawPrefix = `${currentProject.id}__`;
+      const candidates = folderFiles.filter(
+        (f) => f.basename.startsWith(sanitizedPrefix) || f.basename.startsWith(rawPrefix)
+      );
+
+      // Reason: verify via frontmatter for correctness (different raw IDs could
+      // sanitize to the same prefix), but only on the small candidate set.
+      // Legacy chat files may lack projectId frontmatter; treat prefix-matched files
+      // without frontmatter as belonging to this project for backward compatibility.
+      const verified = await Promise.all(
+        candidates.map(async (file) => ({
+          file,
+          projectId: await this.getChatFileProjectId(file),
+        }))
+      );
+      return verified
+        .filter(({ projectId }) => projectId === currentProject.id || projectId === undefined)
+        .map(({ file }) => file);
+    }
+
+    // Reason: no project selected — return files without a projectId in frontmatter.
+    // Also exclude legacy project chat files that lack projectId frontmatter but have
+    // a known project prefix in the filename (to prevent them leaking into global history).
+    const results = await Promise.all(
+      folderFiles.map(async (file) => ({
+        file,
+        projectId: await this.getChatFileProjectId(file),
+      }))
+    );
+    return results
+      .filter(({ file, projectId }) => !projectId && !hasKnownProjectPrefix(file.basename))
+      .map(({ file }) => file);
   }
 
   /**
@@ -661,7 +735,9 @@ ${conversationSummary}`;
 
     // Prefix from an input project, global project, or empty if none
     const currentProject = project === undefined ? getCurrentProject() : project;
-    const filePrefix = currentProject ? `${currentProject.id}__` : "";
+    const filePrefix = currentProject
+      ? `${sanitizeVaultPathSegment(currentProject.id)}__`
+      : "";
 
     // Calculate fixed components in bytes
     const extensionBytes = getUtf8ByteLength(".md");
@@ -727,10 +803,10 @@ ${conversationSummary}`;
     return `---
 epoch: ${firstMessageEpoch}
 modelKey: "${escapeYamlString(modelKey)}"
-${topic ? `topic: "${topic}"` : ""}
+${topic ? `topic: "${escapeYamlString(topic)}"` : ""}
 ${lastAccessedAt ? `lastAccessedAt: ${lastAccessedAt}` : ""}
-${currentProject ? `projectId: ${currentProject.id}` : ""}
-${currentProject ? `projectName: ${currentProject.name}` : ""}
+${currentProject ? `projectId: "${escapeYamlString(currentProject.id)}"` : ""}
+${currentProject ? `projectName: "${escapeYamlString(currentProject.name)}"` : ""}
 tags:
   - ${settings.defaultConversationTag}
 ---

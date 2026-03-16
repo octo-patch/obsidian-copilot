@@ -17,11 +17,13 @@ import { CustomCommandRegister } from "@/commands/customCommandRegister";
 import { migrateCommands, suggestDefaultCommands } from "@/commands/migrator";
 import { migrateSystemPromptsFromSettings } from "@/system-prompts/migration";
 import { SystemPromptRegister } from "@/system-prompts/systemPromptRegister";
+import { ProjectRegister } from "@/projects/projectRegister";
+import { sanitizeVaultPathSegment } from "@/projects/projectUtils";
 import { ABORT_REASON, CHAT_VIEWTYPE, DEFAULT_OPEN_AREA, EVENT_NAMES } from "@/constants";
 import { ChatManager } from "@/core/ChatManager";
 import { MessageRepository } from "@/core/MessageRepository";
 import { encryptAllKeys } from "@/encryptionService";
-import { logInfo, logWarn } from "@/logger";
+import { logError, logInfo, logWarn } from "@/logger";
 import { logFileManager } from "@/logFileManager";
 import { UserMemoryManager } from "@/memory/UserMemoryManager";
 import { clearRecordedPromptPayload } from "@/LLMProviders/chainRunner/utils/promptPayloadRecorder";
@@ -65,9 +67,15 @@ import {
   extractChatDate,
   extractChatLastAccessedAtMs,
   extractChatTitle,
+  hasKnownProjectPrefix,
 } from "@/utils/chatHistoryUtils";
 import { RecentUsageManager } from "@/utils/recentUsageManager";
-import { listMarkdownFiles, patchFrontmatter, resolveFileByPath } from "@/utils/vaultAdapterUtils";
+import {
+  listMarkdownFiles,
+  patchFrontmatter,
+  readFrontmatterViaAdapter,
+  resolveFileByPath,
+} from "@/utils/vaultAdapterUtils";
 import { v4 as uuidv4 } from "uuid";
 
 // Removed unused FileTrackingState interface
@@ -81,6 +89,7 @@ export default class CopilotPlugin extends Plugin {
   fileParserManager: FileParserManager;
   customCommandRegister: CustomCommandRegister;
   systemPromptRegister: SystemPromptRegister;
+  projectRegister: ProjectRegister;
   settingsUnsubscriber?: () => void;
   chatUIState: ChatUIState;
   userMemoryManager: UserMemoryManager;
@@ -203,8 +212,18 @@ export default class CopilotPlugin extends Plugin {
 
     this.customCommandRegister = new CustomCommandRegister(this, this.app.vault);
     this.systemPromptRegister = new SystemPromptRegister(this, this.app.vault);
+    this.projectRegister = new ProjectRegister(this.app.vault);
 
     this.app.workspace.onLayoutReady(() => {
+      // Reason: projects must initialize after vault file tree is indexed (onLayoutReady),
+      // not in onload(). Otherwise getAbstractFileByPath() returns null for non-hidden
+      // folders and the adapter fallback creates synthetic TFiles that crash vault.read().
+      // This matches the system-prompts initialization pattern.
+      this.projectRegister.initialize().catch((error) => {
+        logError("[Projects] ProjectRegister initialization failed", error);
+        new Notice("Failed to load projects. Check console for details.");
+      });
+
       // Initialize custom commands
       this.customCommandRegister.initialize().then(migrateCommands).then(suggestDefaultCommands);
 
@@ -239,6 +258,7 @@ export default class CopilotPlugin extends Plugin {
 
     this.customCommandRegister.cleanup();
     this.systemPromptRegister.cleanup();
+    this.projectRegister.cleanup();
     this.settingsUnsubscriber?.();
 
     // Cleanup selection handler
@@ -636,22 +656,54 @@ export default class CopilotPlugin extends Plugin {
     const folderFiles = await listMarkdownFiles(this.app, getSettings().defaultSaveFolder);
     if (folderFiles.length === 0) return [];
 
-    // Get current project ID if in a project
     const currentProject = getCurrentProject();
-    const currentProjectId = currentProject?.id;
 
-    if (currentProjectId) {
-      // In project mode: return only files with this project's ID prefix
-      const projectPrefix = `${currentProjectId}__`;
-      return folderFiles.filter((file) => file.basename.startsWith(projectPrefix));
-    } else {
-      // In non-project mode: return only files without any project ID prefix
-      // This assumes project IDs always use the format projectId__ as prefix
-      return folderFiles.filter((file) => {
-        // Check if the filename has any projectId__ prefix pattern
-        return !file.basename.match(/^[a-zA-Z0-9-]+__/);
-      });
-    }
+    // Reason: pre-filter by filename prefix in project mode to avoid O(n) frontmatter reads.
+    // Matches both sanitized and raw prefixes for backward compatibility.
+    const filesToCheck = currentProject
+      ? folderFiles.filter((file) => {
+          const sanitizedPrefix = `${sanitizeVaultPathSegment(currentProject.id)}__`;
+          const rawPrefix = `${currentProject.id}__`;
+          return file.basename.startsWith(sanitizedPrefix) || file.basename.startsWith(rawPrefix);
+        })
+      : folderFiles;
+
+    // Reason: verify via frontmatter for correctness (handles prefix collisions).
+    // Falls back to adapter read for hidden-directory files where metadataCache is null.
+    const results = await Promise.all(
+      filesToCheck.map(async (file) => {
+        const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+        let projectId: unknown = fm?.projectId;
+
+        if (projectId === undefined && !fm) {
+          try {
+            const adapterFm = await readFrontmatterViaAdapter(this.app, file.path);
+            projectId = adapterFm?.projectId;
+          } catch {
+            // Ignore read errors for filtering purposes
+          }
+        }
+
+        const fileProjectId =
+          typeof projectId === "string"
+            ? projectId.trim() || undefined
+            : typeof projectId === "number"
+              ? String(projectId)
+              : undefined;
+
+        return { file, fileProjectId };
+      })
+    );
+
+    // Reason: legacy chat files may lack projectId frontmatter. In project mode,
+    // prefix-matched files without frontmatter are treated as belonging to this project.
+    // In non-project mode, only show files that have no projectId AND no known project prefix.
+    return results
+      .filter(({ file, fileProjectId }) => {
+        if (currentProject) return fileProjectId === currentProject.id || fileProjectId === undefined;
+        return !fileProjectId && !hasKnownProjectPrefix(file.basename);
+      })
+      .map(({ file }) => file);
   }
 
   async getChatHistoryItems(): Promise<ChatHistoryItem[]> {

@@ -1,5 +1,24 @@
+import { sanitizeVaultPathSegment } from "@/projects/projectPaths";
+import { getCachedProjectRecords } from "@/projects/state";
 import { formatDateTime } from "@/utils";
 import { TFile } from "obsidian";
+
+/**
+ * Check if a chat file's basename matches a known project ID prefix.
+ * Used to exclude legacy project chat files (which lack projectId frontmatter)
+ * from the non-project chat history view.
+ *
+ * @param basename - File basename to check
+ * @returns true if the basename starts with a known project prefix
+ */
+export function hasKnownProjectPrefix(basename: string): boolean {
+  const records = getCachedProjectRecords();
+  return records.some((r) => {
+    const sanitizedPrefix = `${sanitizeVaultPathSegment(r.project.id)}__`;
+    const rawPrefix = `${r.project.id}__`;
+    return basename.startsWith(sanitizedPrefix) || basename.startsWith(rawPrefix);
+  });
+}
 
 /**
  * Extract chat title from a file.
@@ -16,8 +35,31 @@ export function extractChatTitle(file: TFile): string {
   }
 
   // Fallback to extracting from filename
-  // First, remove project ID prefix if it exists (format: projectId__)
-  const basename = file.basename.replace(/^[a-zA-Z0-9-]+__/, "");
+  // Reason: use the exact frontmatter projectId to strip the prefix precisely,
+  // rather than guessing which characters the sanitized prefix may contain.
+  // Coerce numeric IDs (YAML parses unquoted digits as numbers).
+  let basename = file.basename;
+  const rawProjectId = frontmatter?.projectId;
+  const projectId =
+    typeof rawProjectId === "string"
+      ? rawProjectId.trim()
+      : typeof rawProjectId === "number"
+        ? String(rawProjectId)
+        : "";
+
+  if (projectId) {
+    const sanitizedPrefix = `${sanitizeVaultPathSegment(projectId)}__`;
+    const rawPrefix = `${projectId}__`;
+    if (basename.startsWith(sanitizedPrefix)) {
+      basename = basename.slice(sanitizedPrefix.length);
+    } else if (basename.startsWith(rawPrefix)) {
+      basename = basename.slice(rawPrefix.length);
+    }
+  } else {
+    // Reason: hidden-directory files have no metadataCache entry, so projectId
+    // is unavailable. Fall back to heuristic regex to strip common prefixes.
+    basename = basename.replace(/^[a-zA-Z0-9_-]+__/, "");
+  }
 
   // Remove {$date} and {$time} parts from the filename
   return basename
