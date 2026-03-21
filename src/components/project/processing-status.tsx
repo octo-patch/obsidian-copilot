@@ -31,6 +31,7 @@ import {
   HelpCircle,
   Loader2,
   RefreshCw,
+  X,
   Youtube,
 } from "lucide-react";
 import React, { useCallback, useRef, useState } from "react";
@@ -41,8 +42,12 @@ interface ProcessingStatusProps {
   onRetry?: (id: string) => void;
   /** Optional: callback to open a cached item's parsed content (file or URL). */
   onOpenCachedItem?: (item: ProcessingItem) => void;
+  /** Optional: callback to remove a failed URL from the project config. */
+  onRemoveUrl?: (item: ProcessingItem) => void;
   defaultExpanded?: boolean;
   maxHeight?: string;
+  /** When false, hides the title and description. Use for embedding inside another panel. */
+  showHeader?: boolean;
 }
 
 /**
@@ -126,30 +131,50 @@ function getStatusLabel(status: ProcessingItem["status"], contentEmpty?: boolean
   }
 }
 
+/** Status priority for sorting: active/problematic items first, completed last. */
+const STATUS_SORT_PRIORITY: Record<ProcessingItem["status"], number> = {
+  processing: 0,
+  failed: 1,
+  pending: 2,
+  unsupported: 3,
+  ready: 4,
+};
+
+/** Sort items by status priority. Same-status items retain their original relative order. */
+function sortByStatusPriority(items: ProcessingItem[]): ProcessingItem[] {
+  return [...items].sort(
+    (a, b) => (STATUS_SORT_PRIORITY[a.status] ?? 99) - (STATUS_SORT_PRIORITY[b.status] ?? 99)
+  );
+}
+
 export function ProcessingStatus({
   items,
   onRetry,
   onOpenCachedItem,
+  onRemoveUrl,
   defaultExpanded = false,
   maxHeight,
+  showHeader = true,
 }: ProcessingStatusProps) {
   const [isExpanded, setIsExpanded] = useState(defaultExpanded);
   const counts = getStatusCounts(items);
 
-  const fileItems = items.filter((i) => i.source === "file");
-  const urlItems = items.filter((i) => i.source === "url");
+  const sortedFileItems = sortByStatusPriority(items.filter((i) => i.source === "file"));
+  const sortedUrlItems = sortByStatusPriority(items.filter((i) => i.source === "url"));
 
   return (
     <div className="tw-space-y-2">
-      {/* Title Row */}
-      <div className="tw-space-y-1">
-        <div className="tw-flex tw-items-center tw-gap-2">
-          <h4 className="tw-text-sm tw-font-medium tw-text-normal">Content Conversion</h4>
+      {/* Title Row — hidden when embedded inside another panel */}
+      {showHeader && (
+        <div className="tw-space-y-1">
+          <div className="tw-flex tw-items-center tw-gap-2">
+            <h4 className="tw-text-sm tw-font-medium tw-text-normal">Content Conversion</h4>
+          </div>
+          <p className="tw-text-ui-smaller tw-text-muted">
+            Non-markdown files (PDF, images, web pages, ...) are converted to text for AI.
+          </p>
         </div>
-        <p className="tw-text-ui-smaller tw-text-muted">
-          Non-markdown files (PDF, images, web pages, ...) are converted to text for AI.
-        </p>
-      </div>
+      )}
 
       {/* Empty state when no non-markdown files or URLs exist */}
       {items.length === 0 && (
@@ -234,16 +259,16 @@ export function ProcessingStatus({
               {/* Reason: each section scrolls independently so files don't push URLs out of view */}
               <div className="tw-space-y-3 tw-border-t tw-border-border tw-p-3">
                 {/* From Files Section */}
-                {fileItems.length > 0 && (
+                {sortedFileItems.length > 0 && (
                   <div className="tw-space-y-2">
                     <div className="tw-flex tw-items-center tw-gap-1.5 tw-px-1">
                       <FolderOpen className="tw-size-3.5 tw-text-accent" />
                       <span className="tw-text-ui-smaller tw-font-medium tw-text-muted">
-                        From Files ({fileItems.length})
+                        From Files ({sortedFileItems.length})
                       </span>
                     </div>
                     <ScrollableList maxHeight={maxHeight || "200px"}>
-                      {fileItems.map((item) => (
+                      {sortedFileItems.map((item) => (
                         <ProcessingItemRow
                           key={item.id}
                           item={item}
@@ -258,23 +283,25 @@ export function ProcessingStatus({
                 )}
 
                 {/* From URLs Section */}
-                {urlItems.length > 0 && (
+                {sortedUrlItems.length > 0 && (
                   <div className="tw-space-y-2">
                     <div className="tw-flex tw-items-center tw-gap-1.5 tw-px-1">
                       <Globe className="tw-size-3.5 tw-text-accent" />
                       <span className="tw-text-ui-smaller tw-font-medium tw-text-muted">
-                        From URLs ({urlItems.length})
+                        From URLs ({sortedUrlItems.length})
                       </span>
                     </div>
-                    {/* Reason: reverse order so newly added URLs appear at top */}
                     <ScrollableList maxHeight={maxHeight || "200px"}>
-                      {[...urlItems].reverse().map((item) => (
+                      {sortedUrlItems.map((item) => (
                         <ProcessingItemRow
                           key={item.id}
                           item={item}
                           onRetry={onRetry}
                           onOpenCached={
                             onOpenCachedItem ? () => onOpenCachedItem(item) : undefined
+                          }
+                          onRemove={
+                            onRemoveUrl ? () => onRemoveUrl(item) : undefined
                           }
                         />
                       ))}
@@ -340,11 +367,14 @@ function ProcessingItemRow({
   item,
   onRetry,
   onOpenCached,
+  onRemove,
 }: {
   item: ProcessingItem;
   onRetry?: (id: string) => void;
   /** Callback to open the cached parsed content for this file item. */
   onOpenCached?: () => void;
+  /** Callback to remove this URL from the project config. Only for URL items. */
+  onRemove?: () => void;
 }) {
   const isProcessing = item.status === "processing";
   const isFailed = item.status === "failed";
@@ -400,23 +430,41 @@ function ProcessingItemRow({
       )}
 
       {/* Error row for failed items:
-          - Show retry button only when onRetry is provided (i.e. active project).
-          - Non-active projects display the error text without a retry action. */}
+          - Retry icon only when onRetry is provided (i.e. active project).
+          - Remove icon only when onRemove is provided (URL items only).
+          - Non-active projects display the error text without actions. */}
       {isFailed && (
         <div className="tw-mt-2 tw-flex tw-items-center tw-justify-between">
           <TruncatedText className="tw-flex-1 tw-text-ui-smaller tw-text-error">
             {item.error || "Conversion failed"}
           </TruncatedText>
-          {onRetry && (
-            <Button
-              variant="ghost"
-              onClick={() => onRetry(item.id)}
-              className="tw-ml-2 tw-h-6 tw-px-2 tw-text-ui-smaller"
-            >
-              <RefreshCw className="tw-mr-1 tw-size-3" />
-              Retry
-            </Button>
-          )}
+          <div className="tw-flex tw-shrink-0 tw-items-center tw-gap-1">
+            {onRetry && (
+              <Button
+                variant="ghost2"
+                size="icon"
+                onClick={() => onRetry(item.id)}
+                title="Retry"
+                className="tw-size-5 tw-text-muted hover:tw-text-accent"
+              >
+                <RefreshCw className="tw-size-3.5" />
+              </Button>
+            )}
+            {onRemove && (
+              <Button
+                variant="ghost2"
+                size="icon"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRemove();
+                }}
+                title="Remove URL from project"
+                className="tw-size-5 tw-text-muted hover:tw-text-error"
+              >
+                <X className="tw-size-3.5" />
+              </Button>
+            )}
+          </div>
         </div>
       )}
     </div>

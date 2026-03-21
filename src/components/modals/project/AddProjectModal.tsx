@@ -1,12 +1,9 @@
-import { getCurrentProject, ProjectConfig, useProjectContextLoad } from "@/aiParams";
-import { ProjectContextCache, type ContextCache } from "@/cache/projectContextCache";
+import { ProjectConfig } from "@/aiParams";
 import { ContextManageModal } from "@/components/modals/project/context-manage-modal";
 import { openCachedItemPreview } from "@/utils/cacheFileOpener";
 import type { ProcessingItem } from "@/components/project/processingAdapter";
-import {
-  buildProcessingItems,
-} from "@/components/project/processingAdapter";
 import { ProcessingStatus } from "@/components/project/processing-status";
+import { useProjectProcessingData } from "@/components/project/useProjectProcessingData";
 import { Button } from "@/components/ui/button";
 import { FormField } from "@/components/ui/form-field";
 import { HelpTooltip } from "@/components/ui/help-tooltip";
@@ -19,10 +16,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { UrlTagInput } from "@/components/ui/url-tag-input";
 import { SystemPromptSyntaxInstruction } from "@/components/SystemPromptSyntaxInstruction";
 import { DEFAULT_MODEL_SETTING } from "@/constants";
-import { getMatchingPatterns, shouldIndexFile } from "@/search/searchUtils";
 import { ProjectContextBadgeList } from "@/components/project/ProjectContextBadgeList";
 import { getModelKeyFromModel, useSettingsValue } from "@/settings/model";
-import { FileParserManager } from "@/tools/FileParserManager";
 import { checkModelApiKey, err2String, randomUUID } from "@/utils";
 import { Settings } from "lucide-react";
 import {
@@ -31,8 +26,8 @@ import {
   serializeProjectUrls,
 } from "@/utils/urlTagUtils";
 import type CopilotPlugin from "@/main";
-import { App, Modal, Notice, TFile } from "obsidian";
-import React, { useEffect, useMemo, useState } from "react";
+import { App, Modal, Notice } from "obsidian";
+import React, { useMemo, useState } from "react";
 import { createRoot, Root } from "react-dom/client";
 
 interface AddProjectModalContentProps {
@@ -89,76 +84,12 @@ function AddProjectModalContent({
     [formData.contextSource?.webUrls, formData.contextSource?.youtubeUrls]
   );
 
-  // Reason: Load the project's persistent context cache.
-  // undefined = still loading, null = loaded but no cache exists, ContextCache = loaded with data.
-  // Reason: Re-fetch cache when contextLoadState changes so contentEmpty detection stays current.
-  // Without this, the one-time cache snapshot would go stale as URLs finish processing.
-  const [projectCache, setProjectCache] = useState<ContextCache | null | undefined>(undefined);
-  const [contextLoadState] = useProjectContextLoad();
-  useEffect(() => {
-    if (!initialProject) return;
-    let mounted = true;
-    ProjectContextCache.getInstance().get(initialProject).then((cache) => {
-      if (mounted) setProjectCache(cache);
-    });
-    return () => {
-      mounted = false;
-    };
-  }, [initialProject, contextLoadState]);
-
-  // Reason: isCurrentProject drives whether we show live state or cache-fallback state.
-  // We use initialProject (the saved config) rather than formData (the draft) because
-  // the load state corresponds to the already-saved configuration, not unsaved edits.
-  const isCurrentProject = !!initialProject && initialProject.id === getCurrentProject()?.id;
-
-  // Reason: Enumerate all vault files matching this project's inclusion/exclusion patterns
-  // so the adapter can determine each file's processing status independently of liveState.total.
-  // Deferred to useEffect so the vault scan doesn't block the initial modal render.
-  const [projectFiles, setProjectFiles] = useState<TFile[]>([]);
-  useEffect(() => {
-    if (!initialProject) {
-      setProjectFiles([]);
-      return;
-    }
-    const { inclusions, exclusions } = getMatchingPatterns({
-      inclusions: initialProject.contextSource?.inclusions,
-      exclusions: initialProject.contextSource?.exclusions,
-      isProject: true,
-    });
-    setProjectFiles(
-      app.vault.getFiles().filter((file) => shouldIndexFile(file, inclusions, exclusions, true))
-    );
-  }, [initialProject]);
-
-  // Reason: Get the set of file extensions supported in project mode once per render cycle.
-  // This is a static method so memoizing with empty deps is safe — the set never changes at runtime.
-  const supportedExtensions = useMemo(() => FileParserManager.getProjectSupportedExtensions(), []);
-
-  // Reason: merge draft contextSource into initialProject so the Content Conversion
-  // panel reflects the current form state (newly added URLs show as "Pending").
-  // Status data (ready/failed/processing) still comes from live state and cache.
-  const previewProject = useMemo<ProjectConfig | null>(() => {
-    if (!initialProject) return null;
-    return {
-      ...initialProject,
-      contextSource: formData.contextSource,
-    };
-  }, [initialProject, formData.contextSource]);
-
-  const processingData = useMemo(() => {
-    if (!previewProject) return null;
-    // Reason: Don't render until cache is loaded for non-current projects to avoid empty state flash.
-    // Current project has live state so it can render immediately without cache.
-    if (projectCache === undefined && !isCurrentProject) return null;
-    return buildProcessingItems({
-      project: previewProject,
-      isCurrentProject,
-      liveState: contextLoadState,
-      projectCache,
-      projectFiles,
-      supportedExtensions,
-    });
-  }, [previewProject, isCurrentProject, contextLoadState, projectCache, projectFiles, supportedExtensions]);
+  // Reason: Shared hook handles cache loading, file enumeration, and processingData construction.
+  // contextSource draft is passed so newly added (unsaved) URLs appear as "Pending".
+  const { processingData, projectCache, isCurrentProject } = useProjectProcessingData({
+    cacheProject: initialProject ?? null,
+    contextSource: formData.contextSource,
+  });
 
 
 
@@ -253,6 +184,16 @@ function AddProjectModalContent({
   /** Handle opening cached parsed content for any item (file or URL) */
   const handleOpenCachedItem = (item: ProcessingItem) => {
     openCachedItemPreview(app, projectCache, item);
+  };
+
+  /** Handle removing a failed URL from the project config via ProcessingStatus × button */
+  const handleRemoveUrl = (item: ProcessingItem) => {
+    // Reason: reuse the same URL removal logic as UrlTagInput.
+    // item.id for URL items is the raw URL string.
+    const remaining = urlItems.filter((u) => u.id !== item.id);
+    const { webUrls, youtubeUrls } = serializeProjectUrls(remaining);
+    handleInputChange("contextSource.webUrls", webUrls);
+    handleInputChange("contextSource.youtubeUrls", youtubeUrls);
   };
 
   /** Handle retry for failed processing items */
@@ -493,6 +434,7 @@ function AddProjectModalContent({
               items={processingData.items}
               onRetry={isCurrentProject ? handleRetry : undefined}
               onOpenCachedItem={projectCache != null ? handleOpenCachedItem : undefined}
+              onRemoveUrl={handleRemoveUrl}
               defaultExpanded={false}
               maxHeight="200px"
             />

@@ -4,7 +4,7 @@ import ChainManager from "@/LLMProviders/chainManager";
 import { parseReasoningBlock } from "@/LLMProviders/chainRunner/utils/AgentReasoningState";
 import { logError, logInfo, logWarn } from "@/logger";
 import { sanitizeVaultPathSegment } from "@/projects/projectUtils";
-import { hasKnownProjectPrefix } from "@/utils/chatHistoryUtils";
+import { filterChatHistoryFiles, readChatPathProjectId } from "@/utils/chatHistoryUtils";
 import { getSettings } from "@/settings/model";
 import { ChatMessage } from "@/types/message";
 import {
@@ -116,14 +116,21 @@ export class ChatPersistenceManager {
         !isInVaultCache(this.app, preferredFileName) &&
         (await this.app.vault.adapter.exists(preferredFileName))
       ) {
-        // File exists on disk but not in the vault cache.
-        // This happens when the save folder is a hidden directory (path starting with '.')
-        // because Obsidian's metadata cache does not index hidden paths.
-        await this.app.vault.adapter.write(preferredFileName, noteContent);
-        new Notice("Existing chat note found - updating it now.");
-        logInfo(
-          `[ChatPersistenceManager] Updated existing chat file via adapter: ${preferredFileName}`
-        );
+        // File exists on disk but not in the vault cache (hidden directory).
+        // Reason: check ownership before overwriting to prevent cross-project collision.
+        const safePath = await this.resolveChatSavePath(preferredFileName, currentProject);
+        await this.app.vault.adapter.write(safePath, noteContent);
+        if (safePath !== preferredFileName) {
+          new Notice(`Chat saved as note: ${safePath}`);
+          logWarn(
+            `[ChatPersistenceManager] Avoided cross-project overwrite in hidden folder. Created: ${safePath}`
+          );
+        } else {
+          new Notice("Existing chat note found - updating it now.");
+          logInfo(
+            `[ChatPersistenceManager] Updated existing chat file via adapter: ${preferredFileName}`
+          );
+        }
       } else {
         // File doesn't exist, create a new one
         try {
@@ -148,7 +155,8 @@ export class ChatPersistenceManager {
                 conflictProjectId !== currentProjectId
               ) {
                 // Different project owns this file — generate a unique name instead
-                const uniqueName = `${settings.defaultSaveFolder}/${sanitizeVaultPathSegment(currentProjectId)}__chat-${firstMessageEpoch}.md`;
+                const rawUniqueName = `${settings.defaultSaveFolder}/${sanitizeVaultPathSegment(currentProjectId)}__chat-${firstMessageEpoch}.md`;
+                const uniqueName = await this.resolveChatSavePath(rawUniqueName, currentProject);
                 targetFile = await this.app.vault.create(uniqueName, noteContent);
                 new Notice(`Chat saved as note: ${uniqueName}`);
                 logWarn(
@@ -175,19 +183,30 @@ export class ChatPersistenceManager {
               }
             } else {
               // File exists on disk but not in vault cache (hidden directory)
-              await this.app.vault.adapter.write(preferredFileName, noteContent);
-              new Notice("Existing chat note found - updating it now.");
-              logInfo(
-                `[ChatPersistenceManager] Resolved save conflict via adapter: ${preferredFileName}`
-              );
+              // Reason: check ownership before overwriting to prevent cross-project collision.
+              const safePath = await this.resolveChatSavePath(preferredFileName, currentProject);
+              await this.app.vault.adapter.write(safePath, noteContent);
+              if (safePath !== preferredFileName) {
+                new Notice(`Chat saved as note: ${safePath}`);
+                logWarn(
+                  `[ChatPersistenceManager] Avoided cross-project overwrite via adapter. Created: ${safePath}`
+                );
+              } else {
+                new Notice("Existing chat note found - updating it now.");
+                logInfo(
+                  `[ChatPersistenceManager] Resolved save conflict via adapter: ${preferredFileName}`
+                );
+              }
             }
           } else if (this.isNameTooLongError(error)) {
             // Single fallback: minimal guaranteed-to-work filename with project prefix
-            const currentProject = getCurrentProject();
-            const filePrefix = currentProject
-              ? `${sanitizeVaultPathSegment(currentProject.id)}__`
+            const fallbackProject = getCurrentProject();
+            const filePrefix = fallbackProject
+              ? `${sanitizeVaultPathSegment(fallbackProject.id)}__`
               : "";
-            const fallbackName = `${settings.defaultSaveFolder}/${filePrefix}chat-${firstMessageEpoch}.md`;
+            const rawFallbackName = `${settings.defaultSaveFolder}/${filePrefix}chat-${firstMessageEpoch}.md`;
+            // Reason: check ownership to prevent cross-project collision on fallback path
+            const fallbackName = await this.resolveChatSavePath(rawFallbackName, currentProject);
 
             try {
               targetFile = await this.app.vault.create(fallbackName, noteContent);
@@ -221,6 +240,7 @@ export class ChatPersistenceManager {
                   );
                 } else {
                   // File exists on disk but not in vault cache (hidden directory)
+                  // Reason: resolveChatSavePath already checked ownership above
                   await this.app.vault.adapter.write(fallbackName, noteContent);
                   new Notice("Existing chat note found - updating it now.");
                   logInfo(
@@ -267,28 +287,35 @@ export class ChatPersistenceManager {
   }
 
   /**
-   * Read the exact projectId stored in a chat note's frontmatter.
-   * Reason: uses frontmatter instead of filename prefix to avoid collisions when
-   * different raw project IDs sanitize to the same filename prefix.
-   * Falls back to adapter read for hidden-directory files where metadataCache is null.
+   * Resolve a safe chat save path for the current project.
+   * If the file at `preferredPath` already exists and belongs to a different project,
+   * returns a suffixed path to avoid cross-project overwrites.
    */
-  private async getChatFileProjectId(file: TFile): Promise<string | undefined> {
-    const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
-    let projectId: unknown = fm?.projectId;
+  private async resolveChatSavePath(
+    preferredPath: string,
+    currentProject: ProjectConfig | null
+  ): Promise<string> {
+    if (!(await this.app.vault.adapter.exists(preferredPath))) return preferredPath;
 
-    // Reason: hidden-directory files are synthetic TFiles not indexed by metadataCache
-    if (projectId === undefined && !fm) {
-      try {
-        const adapterFm = await readFrontmatterViaAdapter(this.app, file.path);
-        projectId = adapterFm?.projectId;
-      } catch {
-        return undefined;
-      }
+    const currentProjectId = currentProject?.id;
+    if (!currentProjectId) return preferredPath;
+
+    const existingProjectId = await readChatPathProjectId(this.app, preferredPath);
+
+    // Reason: if no ownership recorded, or same project — safe to reuse
+    if (!existingProjectId || existingProjectId === currentProjectId) {
+      return preferredPath;
     }
 
-    if (typeof projectId === "string") return projectId.trim() || undefined;
-    if (typeof projectId === "number") return String(projectId);
-    return undefined;
+    // Different project owns this path — generate a unique suffix
+    const basePath = preferredPath.replace(/\.md$/i, "");
+    let suffix = 2;
+    let candidate = `${basePath}-${suffix}.md`;
+    while (await this.app.vault.adapter.exists(candidate)) {
+      suffix++;
+      candidate = `${basePath}-${suffix}.md`;
+    }
+    return candidate;
   }
 
   /**
@@ -301,42 +328,16 @@ export class ChatPersistenceManager {
 
     const currentProject = getCurrentProject();
 
-    // Reason: pre-filter by filename prefix to avoid O(n) frontmatter reads.
-    // New chat files use `<sanitizedId>__` prefix; legacy files may use the raw ID.
-    if (currentProject) {
-      const sanitizedPrefix = `${sanitizeVaultPathSegment(currentProject.id)}__`;
-      const rawPrefix = `${currentProject.id}__`;
-      const candidates = folderFiles.filter(
-        (f) => f.basename.startsWith(sanitizedPrefix) || f.basename.startsWith(rawPrefix)
-      );
+    // Reason: pre-filter by filename prefix in project mode to avoid O(n) frontmatter reads.
+    const filesToCheck = currentProject
+      ? folderFiles.filter((f) => {
+          const sanitizedPrefix = `${sanitizeVaultPathSegment(currentProject.id)}__`;
+          const rawPrefix = `${currentProject.id}__`;
+          return f.basename.startsWith(sanitizedPrefix) || f.basename.startsWith(rawPrefix);
+        })
+      : folderFiles;
 
-      // Reason: verify via frontmatter for correctness (different raw IDs could
-      // sanitize to the same prefix), but only on the small candidate set.
-      // Legacy chat files may lack projectId frontmatter; treat prefix-matched files
-      // without frontmatter as belonging to this project for backward compatibility.
-      const verified = await Promise.all(
-        candidates.map(async (file) => ({
-          file,
-          projectId: await this.getChatFileProjectId(file),
-        }))
-      );
-      return verified
-        .filter(({ projectId }) => projectId === currentProject.id || projectId === undefined)
-        .map(({ file }) => file);
-    }
-
-    // Reason: no project selected — return files without a projectId in frontmatter.
-    // Also exclude legacy project chat files that lack projectId frontmatter but have
-    // a known project prefix in the filename (to prevent them leaking into global history).
-    const results = await Promise.all(
-      folderFiles.map(async (file) => ({
-        file,
-        projectId: await this.getChatFileProjectId(file),
-      }))
-    );
-    return results
-      .filter(({ file, projectId }) => !projectId && !hasKnownProjectPrefix(file.basename))
-      .map(({ file }) => file);
+    return filterChatHistoryFiles(this.app, filesToCheck, currentProject?.id);
   }
 
   /**

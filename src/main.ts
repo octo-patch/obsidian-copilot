@@ -67,13 +67,12 @@ import {
   extractChatDate,
   extractChatLastAccessedAtMs,
   extractChatTitle,
-  hasKnownProjectPrefix,
+  filterChatHistoryFiles,
 } from "@/utils/chatHistoryUtils";
 import { RecentUsageManager } from "@/utils/recentUsageManager";
 import {
   listMarkdownFiles,
   patchFrontmatter,
-  readFrontmatterViaAdapter,
   resolveFileByPath,
 } from "@/utils/vaultAdapterUtils";
 import { v4 as uuidv4 } from "uuid";
@@ -659,7 +658,6 @@ export default class CopilotPlugin extends Plugin {
     const currentProject = getCurrentProject();
 
     // Reason: pre-filter by filename prefix in project mode to avoid O(n) frontmatter reads.
-    // Matches both sanitized and raw prefixes for backward compatibility.
     const filesToCheck = currentProject
       ? folderFiles.filter((file) => {
           const sanitizedPrefix = `${sanitizeVaultPathSegment(currentProject.id)}__`;
@@ -668,42 +666,7 @@ export default class CopilotPlugin extends Plugin {
         })
       : folderFiles;
 
-    // Reason: verify via frontmatter for correctness (handles prefix collisions).
-    // Falls back to adapter read for hidden-directory files where metadataCache is null.
-    const results = await Promise.all(
-      filesToCheck.map(async (file) => {
-        const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
-        let projectId: unknown = fm?.projectId;
-
-        if (projectId === undefined && !fm) {
-          try {
-            const adapterFm = await readFrontmatterViaAdapter(this.app, file.path);
-            projectId = adapterFm?.projectId;
-          } catch {
-            // Ignore read errors for filtering purposes
-          }
-        }
-
-        const fileProjectId =
-          typeof projectId === "string"
-            ? projectId.trim() || undefined
-            : typeof projectId === "number"
-              ? String(projectId)
-              : undefined;
-
-        return { file, fileProjectId };
-      })
-    );
-
-    // Reason: legacy chat files may lack projectId frontmatter. In project mode,
-    // prefix-matched files without frontmatter are treated as belonging to this project.
-    // In non-project mode, only show files that have no projectId AND no known project prefix.
-    return results
-      .filter(({ file, fileProjectId }) => {
-        if (currentProject) return fileProjectId === currentProject.id || fileProjectId === undefined;
-        return !fileProjectId && !hasKnownProjectPrefix(file.basename);
-      })
-      .map(({ file }) => file);
+    return filterChatHistoryFiles(this.app, filesToCheck, currentProject?.id);
   }
 
   async getChatHistoryItems(): Promise<ChatHistoryItem[]> {

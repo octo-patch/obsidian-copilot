@@ -1,7 +1,8 @@
 import { sanitizeVaultPathSegment } from "@/projects/projectPaths";
 import { getCachedProjectRecords } from "@/projects/state";
 import { formatDateTime } from "@/utils";
-import { TFile } from "obsidian";
+import { readFrontmatterViaAdapter } from "@/utils/vaultAdapterUtils";
+import { App, TFile } from "obsidian";
 
 /**
  * Check if a chat file's basename matches a known project ID prefix.
@@ -13,11 +14,103 @@ import { TFile } from "obsidian";
  */
 export function hasKnownProjectPrefix(basename: string): boolean {
   const records = getCachedProjectRecords();
-  return records.some((r) => {
+
+  // Reason: check precise prefix matching against known cached project IDs first.
+  const matchesCachedProject = records.some((r) => {
     const sanitizedPrefix = `${sanitizeVaultPathSegment(r.project.id)}__`;
     const rawPrefix = `${r.project.id}__`;
     return basename.startsWith(sanitizedPrefix) || basename.startsWith(rawPrefix);
   });
+  // Reason: only match precise known project IDs — a broad regex like ^[a-zA-Z0-9_-]+__
+  // would hide legitimate non-project notes (e.g. "foo__bar.md") in the chat folder.
+  return matchesCachedProject;
+}
+
+/**
+ * Coerce a raw frontmatter projectId value to a normalized string or undefined.
+ */
+function coerceProjectId(projectId: unknown): string | undefined {
+  if (typeof projectId === "string") return projectId.trim() || undefined;
+  if (typeof projectId === "number") return String(projectId);
+  return undefined;
+}
+
+/**
+ * Read the projectId from a chat file's frontmatter.
+ * Tries metadataCache first, falls back to adapter read for hidden-directory files.
+ */
+export async function readChatFileProjectId(
+  app: App,
+  file: TFile
+): Promise<string | undefined> {
+  const fm = app.metadataCache.getFileCache(file)?.frontmatter;
+  let projectId: unknown = fm?.projectId;
+
+  // Reason: hidden-directory files are not indexed by metadataCache
+  if (projectId === undefined && !fm) {
+    try {
+      const adapterFm = await readFrontmatterViaAdapter(app, file.path);
+      projectId = adapterFm?.projectId;
+    } catch {
+      return undefined;
+    }
+  }
+
+  return coerceProjectId(projectId);
+}
+
+/**
+ * Read the projectId from a chat file path (supports both vault-cached and hidden-directory files).
+ */
+export async function readChatPathProjectId(
+  app: App,
+  filePath: string
+): Promise<string | undefined> {
+  const existingFile = app.vault.getAbstractFileByPath(filePath);
+  if (existingFile instanceof TFile) {
+    return readChatFileProjectId(app, existingFile);
+  }
+
+  try {
+    const adapterFm = await readFrontmatterViaAdapter(app, filePath);
+    return coerceProjectId(adapterFm?.projectId);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Filter chat history files by project ownership.
+ * In project mode: returns files belonging to the given project (by frontmatter or legacy prefix).
+ * In non-project mode: returns files without a projectId, excluding legacy project chats.
+ *
+ * @param app - Obsidian app instance
+ * @param files - Pre-filtered candidate files
+ * @param currentProjectId - Current project ID, or undefined for non-project mode
+ */
+export async function filterChatHistoryFiles(
+  app: App,
+  files: TFile[],
+  currentProjectId?: string
+): Promise<TFile[]> {
+  const results = await Promise.all(
+    files.map(async (file) => ({
+      file,
+      projectId: await readChatFileProjectId(app, file),
+    }))
+  );
+
+  return results
+    .filter(({ file, projectId }) => {
+      if (currentProjectId) {
+        // Reason: legacy files may lack projectId frontmatter; treat prefix-matched
+        // files without frontmatter as belonging to this project for compatibility.
+        return projectId === currentProjectId || projectId === undefined;
+      }
+      // Reason: exclude files with projectId OR known project prefix in filename
+      return !projectId && !hasKnownProjectPrefix(file.basename);
+    })
+    .map(({ file }) => file);
 }
 
 /**

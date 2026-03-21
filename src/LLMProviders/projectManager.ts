@@ -302,7 +302,7 @@ export default class ProjectManager {
       await this.projectContextCache.setCacheSafely(project, updatedContextCacheAfterSources);
 
       // After other contexts are processed, ensure all referenced non-markdown files are parsed and cached
-      await this.processNonMarkdownFiles(project, projectAllFiles);
+      await this.processNonMarkdownFiles(project, projectAllFiles, updatedContextCacheAfterSources);
 
       logInfo(`[loadProjectContext] Completed for project: ${project.name}.`);
       return updatedContextCacheAfterSources;
@@ -804,7 +804,8 @@ modified: ${stat ? new Date(stat.mtime).toISOString() : "unknown"}`;
 
   private async processNonMarkdownFiles(
     project: ProjectConfig,
-    projectAllFiles: TFile[]
+    projectAllFiles: TFile[],
+    contextCache: ContextCache
   ): Promise<void> {
     const nonMarkdownFiles = projectAllFiles.filter((file) => file.extension !== "md");
 
@@ -823,12 +824,28 @@ modified: ${stat ? new Date(stat.mtime).toISOString() : "unknown"}`;
       project
     );
 
+    // Reason: reorder so files with existing cache references are processed first.
+    // This is a heuristic — fileContexts[path] is a cacheKey reference, not a guarantee
+    // that content exists — but in practice, referenced files almost always have valid
+    // cached content, so they complete near-instantly via getOrReuseFileContext().
+    // This prevents slow/failing uncached items from blocking already-cached ones.
+    const likelyCachedFiles: TFile[] = [];
+    const remainingFiles: TFile[] = [];
+    for (const file of nonMarkdownFiles) {
+      if (contextCache.fileContexts[file.path]?.cacheKey) {
+        likelyCachedFiles.push(file);
+      } else {
+        remainingFiles.push(file);
+      }
+    }
+    const orderedFiles = [...likelyCachedFiles, ...remainingFiles];
+
     let processedNonMdCount = 0;
 
     // TODO: Add batch progress feedback (e.g. Notice or status bar update) so users
     // know how many files remain. Consider bounded concurrency (e.g. p-limit) instead
     // of sequential processing for faster throughput on large vaults.
-    for (const file of nonMarkdownFiles) {
+    for (const file of orderedFiles) {
       const filePath = file.path;
       if (this.fileParserManager.supportsExtension(file.extension)) {
         try {

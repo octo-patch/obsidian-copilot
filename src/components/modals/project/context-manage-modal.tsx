@@ -23,8 +23,8 @@ import {
 import { getTagsFromNote } from "@/utils";
 import {
   AlertCircle,
+  ArrowUpRight,
   CheckCircle,
-  ExternalLink,
   FileAudio,
   FileImage,
   FileText,
@@ -312,16 +312,18 @@ function ItemCard({ item, viewMode, loadStatus, onDelete, onOpenCached }: ItemCa
           </Badge>
         )}
         {onOpenCached && loadStatus?.status === "success" && (
-          <button
-            className="tw-hidden tw-cursor-pointer tw-rounded tw-p-0.5 tw-text-muted hover:tw-text-accent group-hover:tw-block"
+          <Button
+            variant="ghost2"
+            size="icon"
+            className="tw-hidden tw-size-5 group-hover:tw-block"
             onClick={(e) => {
               e.stopPropagation();
               onOpenCached();
             }}
             title="View Parsed Content"
           >
-            <ExternalLink className="tw-size-4" />
-          </button>
+            <ArrowUpRight className="tw-size-4" />
+          </Button>
         )}
         <IconComponent
           className="tw-hidden tw-size-4 tw-shrink-0 tw-text-muted hover:tw-text-warning group-hover:tw-block group-hover:tw-flex-none"
